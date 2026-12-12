@@ -34,7 +34,8 @@ def register(payload: RegisterIn, db: Session = Depends(get_db)):
     db.flush()
     db.add(UsageRecord(user_id=user.id, action="user.registered"))
     db.commit()
-    return TokenOut(access_token=create_access_token(user.id), user=UserOut.model_validate(user))
+    return TokenOut(access_token=create_access_token(user.id, {"ver": user.token_version or 0}),
+                    user=UserOut.model_validate(user))
 
 
 @router.post("/login", response_model=TokenOut)
@@ -61,7 +62,8 @@ def login(payload: LoginIn, request: Request, db: Session = Depends(get_db)):
     if user.role != Role.student:
         log_audit(db, user.id, "admin.login", "user", user.id, {"method": "password"})
     db.commit()
-    return TokenOut(access_token=create_access_token(user.id), user=UserOut.model_validate(user))
+    return TokenOut(access_token=create_access_token(user.id, {"ver": user.token_version or 0}),
+                    user=UserOut.model_validate(user))
 
 
 @router.get("/me", response_model=UserOut)
@@ -74,11 +76,14 @@ def change_password(payload: PasswordIn, db: Session = Depends(get_db), user: Us
     if not verify_password(payload.current_password, user.password_hash):
         raise HTTPException(status_code=400, detail="Current password is incorrect")
     user.password_hash = hash_password(payload.new_password)
+    user.token_version = (user.token_version or 0) + 1  # revoke every existing JWT
     log_audit(db, user.id, "user.password_changed", "user", user.id)
     db.commit()
 
 
 @router.post("/logout", status_code=204)
-def logout(user: User = Depends(get_current_user)):
-    """Sessions are stateless JWTs; the client discards the token. Token theft needs secret rotation."""
+def logout(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Revoke all JWTs issued to this account by bumping its token version."""
+    user.token_version = (user.token_version or 0) + 1
+    db.commit()
     return None

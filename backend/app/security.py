@@ -137,6 +137,15 @@ def decode_access_token(token: str) -> dict:
         raise ValueError("invalid token") from None
 
 
+def token_version_matches(payload: dict, user) -> bool:
+    """Revocation check: a token is valid only for its user's current version.
+
+    Tokens issued before the version claim existed count as version 0, which
+    matches the column default, so they stay valid until the first revocation.
+    """
+    return int(payload.get("ver", 0)) == int(getattr(user, "token_version", 0) or 0)
+
+
 # Optional deployment-only FastAPI dependencies. The phone runtime remains stdlib-only.
 try:
     from fastapi import Depends, HTTPException, Request, status
@@ -180,6 +189,8 @@ else:
             raise CREDENTIALS_EXCEPTION
         if user is None or not user.is_active:
             raise HTTPException(status_code=403, detail="Account unavailable")
+        if not token_version_matches(payload, user):
+            raise CREDENTIALS_EXCEPTION
         return user
 
     def require_roles(*roles):

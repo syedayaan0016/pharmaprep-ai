@@ -132,6 +132,21 @@ def test_conftest_database_is_migrated():
         assert ledger_versions(conn) == [m.version for m in MIGRATIONS]
 
 
+def test_token_version_migration_runs_on_sqlalchemy_path_only(tmp_path):
+    sqlalchemy = pytest.importorskip("sqlalchemy")
+    engine = sqlalchemy.create_engine(f"sqlite:///{tmp_path / 'tokenver.db'}")
+    with engine.begin() as conn:
+        conn.execute(sqlalchemy.text("CREATE TABLE users (id INTEGER PRIMARY KEY)"))
+    run_migrations(SQLAlchemyAdapter(engine))
+    with engine.begin() as conn:
+        columns = [row[1] for row in conn.execute(sqlalchemy.text("PRAGMA table_info(users)"))]
+        versions = [row[0] for row in conn.execute(
+            sqlalchemy.text(f"SELECT version FROM {LEDGER_TABLE} ORDER BY version"))]
+    assert "token_version" in columns
+    assert versions == [m.version for m in MIGRATIONS]
+    engine.dispose()
+
+
 def test_sqlalchemy_adapter_uses_the_same_ledger(tmp_path):
     sqlalchemy = pytest.importorskip("sqlalchemy")
     engine = sqlalchemy.create_engine(f"sqlite:///{tmp_path / 'prod.db'}")

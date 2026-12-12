@@ -223,8 +223,18 @@ def _baseline(adapter: BaseAdapter) -> None:
         adapter.executescript(SCHEMA)
 
 
+def _add_token_version(adapter: BaseAdapter) -> None:
+    """JWT revocation counter (production path). The SQLite path revokes by
+    deleting rows from its ``sessions`` table instead, so it is left untouched."""
+    if adapter.kind != "sqlalchemy":
+        return
+    if not adapter.column_exists("users", "token_version"):
+        adapter.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0")
+
+
 MIGRATIONS: list[Migration] = [
     Migration(1, "baseline-schema", _baseline),
+    Migration(2, "user-token-version", _add_token_version),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1].version

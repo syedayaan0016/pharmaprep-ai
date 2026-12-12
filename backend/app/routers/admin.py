@@ -152,6 +152,8 @@ def patch_user(user_id: int, payload: UserPatch, db: Session = Depends(get_db),
         raise HTTPException(status_code=403, detail="Only a Super Admin may change roles")
     for key, value in data.items():
         setattr(user, key, value)
+    if "role" in data or ("is_active" in data and not data["is_active"]):
+        user.token_version = (user.token_version or 0) + 1
     _audit_list(db, admin.id, "user.updated", "user", user_id, data)
     db.commit()
     return UserAdminOut.model_validate(user)
@@ -163,6 +165,7 @@ def suspend(user_id: int, db: Session = Depends(get_db), admin=Depends(admin_onl
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
     user.is_active = False
+    user.token_version = (user.token_version or 0) + 1  # revoke outstanding JWTs
     _audit_list(db, admin.id, "user.suspended", "user", user_id)
     db.commit()
     return {"is_active": False}
@@ -174,6 +177,7 @@ def activate_user(user_id: int, db: Session = Depends(get_db), admin=Depends(adm
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
     user.is_active = True
+    user.token_version = (user.token_version or 0) + 1  # tokens from before suspension stay dead
     _audit_list(db, admin.id, "user.reactivated", "user", user_id)
     db.commit()
     return {"is_active": True}

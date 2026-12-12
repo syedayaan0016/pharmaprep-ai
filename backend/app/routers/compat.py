@@ -16,7 +16,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import ValidationError
 from sqlalchemy import func, or_
@@ -30,6 +30,7 @@ from app.models import (
     Role, Subscription, SubscriptionStatus, UsageRecord, User,
 )
 from app.schemas import LoginIn, RegisterIn, UserPatch
+from app.ratelimit import login_retry_after, record_login_failure, record_login_success
 from app.security import (
     active_subscription, create_access_token, get_current_user, hash_password,
     require_roles, sign, super_admin_only, admin_only, support_only, utcnow, valid_email,
@@ -189,29 +190,40 @@ def register(payload: dict, db: Session = Depends(get_db)):
     db.flush()
     db.add(UsageRecord(user_id=user.id, action="user.registered"))
     db.commit()
-    return {"token": create_access_token(user.id), "user": _user(user)}
+    return {"token": create_access_token(user.id, {"ver": user.token_version or 0}), "user": _user(user)}
 
 
 @router.post("/auth/login")
-def login(payload: dict, db: Session = Depends(get_db)):
+def login(payload: dict, request: Request, db: Session = Depends(get_db)):
     try:
         data = LoginIn(**payload)
     except ValidationError as exc:
         _translate_validation(exc)
     subs.expire_stale(db)
-    user = db.query(User).filter(User.email == data.email.lower().strip()).first()
+    email = data.email.lower().strip()
+    client_ip = request.client.host if request.client else None
+    retry = login_retry_after(email, client_ip)
+    if retry:
+        raise HTTPException(status_code=429,
+                            detail=f"Too many failed attempts. Try again in {retry} seconds.",
+                            headers={"Retry-After": str(retry)})
+    user = db.query(User).filter(User.email == email).first()
     if user is None or not verify_password(data.password, user.password_hash):
+        record_login_failure(email, client_ip)
         raise HTTPException(status_code=401, detail="Invalid email or password")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="Account suspended")
+    record_login_success(email, client_ip)
     user.last_login_at = utcnow()
     db.commit()
-    return {"token": create_access_token(user.id), "user": _user(user)}
+    return {"token": create_access_token(user.id, {"ver": user.token_version or 0}), "user": _user(user)}
 
 
 @router.post("/auth/logout")
-def logout(user: User = Depends(get_current_user)):
-    # The production token is short-lived JWT; client deletion ends the session.
+def logout(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    # Bumping the version revokes every JWT issued to this account.
+    user.token_version = (user.token_version or 0) + 1
+    db.commit()
     return {"ok": True}
 
 
