@@ -18,6 +18,7 @@ from urllib.parse import parse_qs
 
 from . import config as cfg
 from .db import config_map, session, transaction
+from .ratelimit import login_retry_after, record_login_failure, record_login_success
 from .security import (
     create_session, hash_password, iso, parse_iso, require_role, revoke_all_sessions,
     revoke_session, user_from_token, utcnow, valid_email, verify_password,
@@ -37,6 +38,7 @@ class Request:
     body: bytes = b""
     user: sqlite3.Row | None = None
     token: str | None = None
+    client_ip: str | None = None
 
     def json(self) -> dict:
         if not self.body:
@@ -133,7 +135,8 @@ def _token_from(headers: dict[str, str]) -> str | None:
 
 
 def handle(method: str, path: str, headers: dict[str, str] | None = None,
-           body: bytes = b"", query_string: str = "") -> Response:
+           body: bytes = b"", query_string: str = "",
+           client_ip: str | None = None) -> Response:
     method = method.upper()
     path = "/" + path.strip("/") if path.strip("/") else "/"
     headers = {k.lower(): v for k, v in (headers or {}).items()}
@@ -164,7 +167,7 @@ def handle(method: str, path: str, headers: dict[str, str] | None = None,
         if matched.roles and not require_role(user, *matched.roles):
             return ok({"error": "insufficient permissions", "code": "forbidden"}, 403)
 
-    request = Request(method, path, query, headers, body, user, token)
+    request = Request(method, path, query, headers, body, user, token, client_ip)
     try:
         result = matched.handler(request, **params) if params else matched.handler(request)
         if isinstance(result, Response):
@@ -241,12 +244,19 @@ def login(request: Request):
     data = request.json()
     email = str(data.get("email", "")).strip().lower()
     password = data.get("password", "")
+    retry = login_retry_after(email, request.client_ip)
+    if retry:
+        return Response(429, {"error": f"too many failed attempts; try again in {retry} seconds",
+                              "code": "rate_limited", "retry_after": retry},
+                        headers={"Retry-After": str(retry)})
     with session() as conn:
         row = conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
     if not row or not isinstance(password, str) or not verify_password(password, row["password_hash"]):
+        record_login_failure(email, request.client_ip)
         return {"error": "invalid email or password", "code": "invalid_credentials"}, 401
     if not row["is_active"]:
         return {"error": "account suspended", "code": "suspended"}, 403
+    record_login_success(email, request.client_ip)
     with transaction() as conn:
         token = create_session(conn, row["id"])
     return {"token": token, "user": public_user(row)}

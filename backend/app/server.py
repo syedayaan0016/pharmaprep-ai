@@ -78,7 +78,8 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         body = self.rfile.read(length) if length else b""
-        response = api.handle(self.command, parsed.path, dict(self.headers), body, parsed.query)
+        response = api.handle(self.command, parsed.path, dict(self.headers), body, parsed.query,
+                              client_ip=self.client_address[0])
         payload = response.raw if response.raw is not None else json.dumps(
             response.data, ensure_ascii=False
         ).encode("utf-8")

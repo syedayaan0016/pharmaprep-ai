@@ -1,9 +1,10 @@
 """Registration, login, session and password change."""
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import Role, UsageRecord, User
+from app.ratelimit import login_retry_after, record_login_failure, record_login_success
 from app.schemas import LoginIn, PasswordIn, RegisterIn, TokenOut, UserOut
 from app.security import create_access_token, get_current_user, hash_password, verify_password
 from app.services.audit import log_audit
@@ -37,13 +38,24 @@ def register(payload: RegisterIn, db: Session = Depends(get_db)):
 
 
 @router.post("/login", response_model=TokenOut)
-def login(payload: LoginIn, db: Session = Depends(get_db)):
+def login(payload: LoginIn, request: Request, db: Session = Depends(get_db)):
     expire_stale(db)
-    user = db.query(User).filter(User.email == payload.email.lower().strip()).first()
+    email = payload.email.lower().strip()
+    client_ip = request.client.host if request.client else None
+    retry = login_retry_after(email, client_ip)
+    if retry:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed attempts. Try again in {retry} seconds.",
+            headers={"Retry-After": str(retry)},
+        )
+    user = db.query(User).filter(User.email == email).first()
     if user is None or not verify_password(payload.password, user.password_hash):
+        record_login_failure(email, client_ip)
         raise HTTPException(status_code=401, detail="Incorrect email or password")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="This account is suspended")
+    record_login_success(email, client_ip)
     from datetime import datetime, timezone
     user.last_login_at = datetime.now(timezone.utc)
     if user.role != Role.student:
